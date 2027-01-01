@@ -101,21 +101,101 @@ function norm(s) {
   return String(s || "").replace(/[֑-ׇ]/g, "").replace(/[״"׳'`]/g, "")
     .replace(/ך/g, "כ").replace(/ם/g, "מ").replace(/ן/g, "נ").replace(/ף/g, "פ").replace(/ץ/g, "צ").toLowerCase();
 }
-// spelling (5.12.2026): Hebrew is written with or without י/ו ("עקידה" / "עקדה"), and a word has endings and one-letter
-// prefixes ("עקדת", "בעקדה", "והמבול"). A word matches as written; if not, by its letters without י/ו, by that stem
-// without its last letter, or without a prefix letter – each looser form scores less.
-const skel = s => s.replace(/[יו]/g, "");
-function forms(w) {
-  const f = [[w, 1, false]], k = skel(w);
-  if (k.length >= 3 && k !== w) f.push([k, .8, true]);
-  if (k.length >= 4) f.push([k.slice(0, -1), .6, true]);
-  if (w.length >= 4 && /^[בהולמשכ]/.test(w)) {
-    const p = skel(w.slice(1));
-    if (p.length >= 3) f.push([p, .6, true]);
-    if (p.length >= 4) f.push([p.slice(0, -1), .5, true]);
-  }
-  return f;
+// 1.1.2027: how a word matches – the same text as bot-worker/src/words.js (bot_words_sync.py copies it here)
+// WORDS-START
+const W_FIN = {"ך": "כ", "ם": "מ", "ן": "נ", "ף": "פ", "ץ": "צ"};
+// one search form: no niqqud, no gershayim, regular final letters, punctuation -> one space. ו/י stay (they are the word)
+function wnorm(s) {
+  return String(s || "").replace(/[\u0591-\u05BD\u05BF\u05C1-\u05C7]/g, "").replace(/[״"׳'`’“”„]/g, "").toLowerCase()
+    .replace(/[ךםןףץ]/g, c => W_FIN[c]).replace(/[^א-תa-z0-9]+/g, " ").trim();
 }
+const W_STOP = new Set(("של את על עמ אמ או גמ כי לא מה מי זה זו זאת הוא היא המ הנ יש אינ כל אל כמו איכ למה מתי היכנ איפה האמ אשר " +
+  "אני אתה הרב אומר כותב בעניינ בנושא לגבי אודות").split(" "));
+const W_PRE = "והבלמשכ", W_ADD = "ה ו ב ל מ ש כ וה שה וב ול ומ וש וכ כש מה לכ בכ".split(" ");
+const W_NOTPRE = new Set(["בעלי", "מעלי", "משיח"]);      // look like a prefix + a word, and are not
+const W_NOTPL = new Set("דברימ שמות פורימ מצרימ אפרימ ירושלימ שמימ חיימ אלהימ אלוהימ פנימ מימ רחמימ תהלימ תהילימ מרימ שבועות ברית כתובות".split(" "));   // not a plural of a shorter word
+const W_SUF = "ימ ינ ות י ו כ נו כמ המ הנ יו יכ ינו יהמ יכמ יה ותי ותיו ותינו ותיהמ".split(" ");
+const W_SUFH = "ת תו תי תכ תנו תמ ות ותי ותיו ותינו ותיהמ".split(" ");   // תורה -> תורת, תורתו, תורות
+const W_QUOTE = /(^|[^א-ת\w׳'])["“”„״]\s*([^\s"“”„״].*?)\s*["“”„״](?![א-ת\w])/g;
+
+// full / defective spelling of a word: a ו/י in the middle dropped (also two of them) or added
+function wspell(b) {
+  const out = new Set([b]), v = c => c === "ו" || c === "י";
+  const drop = s => { const l = []; for (let i = 1; i < s.length - 1; i++) if (v(s[i])) l.push(s.slice(0, i) + s.slice(i + 1)); return l; };
+  if (b.length >= 5) for (const x of drop(b)) { out.add(x); if (x.length >= 4) for (const y of drop(x)) out.add(y); }
+  if (b.length >= 4) for (let i = 1; i < b.length - 1; i++) if (!v(b[i]) && !v(b[i - 1])) for (const c of "וי") out.add(b.slice(0, i) + c + b.slice(i));
+  return [...out];
+}
+// one word of the question: near = the word itself with prefix letters; infl = its endings and spellings (a looser match);
+// probe = what a quick includes() looks for before the exact check
+const W_CACHE = new Map();
+function wword(w) {
+  if (W_CACHE.has(w)) return W_CACHE.get(w);
+  const heb = /^[א-ת]+$/.test(w), bases = [w], stems = [];
+  if (heb && !W_NOTPRE.has(w)) for (const n of [1, 2]) {
+    const b = w.slice(n);
+    if (b.length >= 3 && (n === 1 ? W_PRE.includes(w[0]) : W_ADD.includes(w.slice(0, 2)))) bases.push(b);
+  }
+  if (w.length === 3 && "לבה".includes(w[0])) bases.push(w.slice(1));   // לבר -> בר, לגן -> גן (only when it is the more common word: wmin)
+  for (const b of bases) {
+    const probes = new Set([b]), infl = [];
+    if (!heb) { if (/^[a-z]{3,}$/.test(w)) infl.push(w + "(?:s|es|ed|ing)"); }
+    else if (b.length === 2 && w.length === 3) infl.push(b);
+    else if (b.length >= 3) {
+      const singles = [];
+      if (!W_NOTPL.has(b)) {     // from the plural or the construct state back to the word: סיפורים -> סיפור, מלחמות/מלחמת -> מלחמה
+        if (b.length >= 5 && /[יו][מנ]$/.test(b) && b.at(-2) === "י") singles.push(b.slice(0, -2));
+        if (b.length >= 5 && b.endsWith("ות")) singles.push(b.slice(0, -2) + "ה", ...(b.length >= 6 ? [b.slice(0, -2)] : []));
+        else if (b.length >= 4 && b.endsWith("ת")) singles.push(b.slice(0, -1) + "ה");
+      }
+      for (const x of [b, ...singles]) for (const y of wspell(x)) {
+        const last = y.at(-1);
+        if (last === "ה") { infl.push(y.slice(0, -1) + "(?:ה|" + W_SUFH.join("|") + ")"); probes.add(y.slice(0, -1)); }
+        else if (last === "י") { infl.push(y + (y.length >= 5 ? "(?:מ|ת|ות)?" : "")); probes.add(y); }
+        else if (last === "ו") { infl.push(y); probes.add(y); }
+        else { infl.push(y + "(?:" + W_SUF.join("|") + ")?"); probes.add(y); }
+      }
+    }
+    const pre = !heb ? "" : b.length === 2 && w.length === 3 ? "[הלב]?" : "(?:" + W_ADD.join("|") + ")?", ps = [...probes].filter(p => ![...probes].some(q => q !== p && p.includes(q)));
+    const not = heb ? "(?!(?:" + [...W_NOTPRE].filter(x => x !== w).join("|") + ") )" : "";   // עלי is not בעלי
+    stems.push({b, ps, near: b.length === 2 && w.length === 3 ? /$^/ : new RegExp(" " + not + pre + b + " "), infl: infl.length ? new RegExp(" " + not + pre + "(?:" + infl.join("|") + ") ") : null,
+      src: not + pre + "(?:" + [b, ...infl].join("|") + ")"});
+  }
+  const o = {w, stems, all: stems};
+  if (W_CACHE.size > 400) W_CACHE.clear();
+  W_CACHE.set(w, o);
+  return o;
+}
+// הכהן -> also כהן, but not שמחה -> מחה: the shorter word counts only if it is a real word in these texts (as in rav_words.py).
+// texts = " normalized " strings; returns the word with the stems that count
+const wmin = (o, k, n) => n[k] >= Math.max(1, (o.all[k].b.length < 3 ? 1 : .3) * n[0]);
+function wreal(o, texts) {
+  if (o.all.length < 2) return o;
+  const n = o.all.map(() => 0), pat = o.all.map(s => " " + s.b + " ");
+  for (const t of texts) for (let k = 0; k < pat.length; k++) if (t.includes(pat[k])) n[k]++;
+  return {...o, stems: o.all.filter((s, k) => !k || wmin(o, k, n))};
+}
+// 2 = the word itself (with prefix letters), 1 = with an ending or another spelling, 0 = not there.  t = " normalized "
+function wlevel(o, t) {
+  let r = 0;
+  for (const s of o.stems) {
+    if (!s.ps.some(p => t.includes(p))) continue;
+    if (s.near.test(t)) return 2;
+    if (!r && s.infl && s.infl.test(t)) r = 1;
+  }
+  return r;
+}
+// a question -> {exact: [" the quoted words "...], words: [the other words that count], run: RegExp of all the words adjacent (or null)}
+function wparse(q) {
+  q = String(q || "").replace(/''|׳׳|``/g, '"');
+  const exact = [];
+  const rest = q.replace(W_QUOTE, (m, a, p) => { p = wnorm(p); if (p) exact.push(" " + p + " "); return a + " "; });
+  const all = wnorm(rest).split(" ").filter(w => w.length >= 2), real = all.filter(w => !W_STOP.has(w));
+  const words = [...new Set(real.length || exact.length ? real : all)].slice(0, 12);
+  return {exact, words, all: wnorm(rest).split(" ").filter(Boolean)};
+}
+const wexact = (ps, t) => ps.every(p => t.includes(p));
+// WORDS-END
 // grades (5.12.2026): the audience is free text ("כיתות א-ב", "כיתה ג׳", "יסודי", "גיל הרך"…) – read it as grades 0 (kindergarten)..12
 const GL = {"א": 1, "ב": 2, "ג": 3, "ד": 4, "ה": 5, "ו": 6, "ז": 7, "ח": 8, "ט": 9, "י": 10, "יא": 11, "יב": 12};
 function grades(s) {
@@ -142,43 +222,49 @@ function grades(s) {
 }
 function prepare(d) {   // the searchable forms of every material: title, topics + parts, summary, audience; and its grades
   d.norm = d.items.map(x => {
-    const t = norm(x[2]), tp = norm(x[6] + " " + (x[9] || "")), sm = norm(x[5]);
-    return [t, tp, sm, norm(x[3]), skel(t), skel(tp), skel(sm)];
+    const pad = s => " " + wnorm(s) + " ";
+    return [pad(x[2]), pad(x[6] + " " + (x[9] || "")), pad(x[5]), norm(x[3])];
   });
   d.gr = d.items.map(x => grades(x[3]));
 }
 const BAD = new Set(["קישור חסום (דורש הרשאה)", "קישור שבור"]);
 function search(D, u) {
-  const words = norm(u.query || "").split(/[\s,.;:־–-]+/).filter(w => w.length > 1).map(forms);
+  const q = wparse(u.query);      // {exact: what was in quotes, words}
+  const words = q.words.map(w => wreal(wword(w), D.norm.map(x => x[0] + x[1] + x[2])));
   const sub = u.parasha ? D.subs.indexOf(u.parasha) : -1;
   const kind = u.kind ? D.kinds.indexOf(u.kind) : -1;
   const qg = u.audience ? grades(u.audience) : null, aud = u.audience && !qg ? norm(u.audience) : "";
-  const hits = [];
+  let hits = [];
+  const near = [];   // three words or more and no material has them all: those that miss one word (1.1.2027)
   D.items.forEach((x, i) => {
     if (sub >= 0 && x[0] !== sub) return;
     if (kind >= 0 && x[1] !== kind) return;
     if (BAD.has(D.kinds[x[1]])) return;
-    const [t, tp, sm, au, kt, ktp, ksm] = D.norm[i];
+    const [t, tp, sm, au] = D.norm[i];
     let score = 0;
     if (qg) {   // a grade was asked: a material for other grades is out; one whose audience is unknown stays, lower
       const g = D.gr[i];
       if (g) { if (![...qg].some(n => g.has(n))) return; score += 1; }
     } else if (aud && !au.includes(aud) && !t.includes(aud)) return;
-    for (const f of words) {
-      let s = 0;
-      for (const [w, wt, loose] of f) {
-        const v = wt * ((loose ? kt : t).includes(w) ? 3 : 0) + wt * ((loose ? ktp : tp).includes(w) ? 2 : 0) + wt * ((loose ? ksm : sm).includes(w) ? 1 : 0);
-        if (v > s) s = v;
-      }
-      if (!s) return;   // every word must appear somewhere (in some form)
+    for (const p of q.exact) {   // in quotes: exactly so, in the name, the topics or the summary
+      const s = (t.includes(p) ? 4 : 0) + (tp.includes(p) ? 2 : 0) + (sm.includes(p) ? 2 : 0);
+      if (!s) return;
+      score += s;
+    }
+    let miss = 0;
+    for (const o of words) {
+      const s = [[t, 3], [tp, 2], [sm, 1]].reduce((a, [x, v]) => a + v * [0, .7, 1][wlevel(o, x)], 0);
+      if (!s && (words.length < 3 || ++miss > 1)) return;   // every word must appear somewhere (in some form)
       score += s;
     }
     score += x[8] === "טוב" ? 0.5 : x[8] === "חלקי" ? 0.2 : 0;
-    hits.push([score, i]);
+    (miss ? near : hits).push([score, i]);
   });
+  const part = !hits.length && near.length > 0;
+  if (part) hits = near;
   hits.sort((a, b) => b[0] - a[0]);
   return {
-    found: hits.length,
+    found: hits.length, ...(part ? {note: "אין חומר שיש בו כל המילים. באלה חסרה מילה אחת – בחר רק מה שבאמת מתאים"} : {}),
     items: hits.slice(0, 25).map(([, i]) => {
       const x = D.items[i], r = {id: "m" + i, title: x[2], parasha: D.subs[x[0]], kind: D.kinds[x[1]], audience: x[3], format: x[4],
         summary: (x[5] || "").slice(0, 320), quality: x[8] || "לא אופיין"};
